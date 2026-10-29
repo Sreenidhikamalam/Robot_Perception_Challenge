@@ -983,8 +983,7 @@ class Index:
         return {"edges": E, "n_dropped": dropped + dropped_small}
 
     def _build_graph(self, vision: Vision, scanner: Scanner) -> dict:
-        """Edges between frames, each carrying where the next frame stands in this one's frame.
-        Only local geometry is trusted: no global map is needed to drive by these."""
+       
         n = self.n
         edges: dict[tuple[int, int], tuple] = {}
 
