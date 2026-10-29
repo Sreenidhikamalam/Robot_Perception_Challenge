@@ -1,33 +1,3 @@
-"""
-Autonomous agent for the Visual Navigation Challenge: it drives the robot to the goal by
-itself and checks in. No keyboard needed (Esc in the viewer window still quits).
-
-    uv run source/my_agent.py --local 7      # practice on the local simulator (any seed)
-    uv run source/my_agent.py --local 12     # a maze the agent has never seen
-    uv run source/my_agent.py                # a real attempt (challenge id in .env)
-
-Nothing here is specific to one maze: the map is built when the agent starts, from the
-exploration data the SDK hands out for the challenge being played, and the goal comes from
-the four goal photos. Classical, CPU only, nothing beyond the kit's own packages.
-
-  1. A laser scanner from one camera image: floor and sky are flat colours, the camera is
-     level at a fixed height, so in every image column the row where the floor meets the
-     nearest wall gives that wall's distance. Lengths are in camera heights.
-  2. A graph of the exploration frames: consecutive frames linked by scan matching, look-alike
-     frames linked when SIFT + RANSAC agree and the rest of the graph does not contradict them.
-  3. The goal: the goal photos matched against the frames; at least two frames must agree.
-  4. Live: each camera frame is scan-matched against the walls around the nearest exploration
-     frame (that frame and its neighbours on the same drive), predicted from the move just
-     sent; SIFT re-anchoring and global re-localisation when the view stops fitting.
-  5. Control: Dijkstra over the graph, a committed route, pure pursuit; the move goes out as a
-     short burst (Action, n). A supervisor notices spinning (turning without getting
-     anywhere) and escapes toward open space; when lost it turns to look, then moves on and
-     looks again. CHECK IN only after the goal photos confirm the spot and heading.
-
-The first run on a maze builds the graph and caches it in cache/nav-<challenge> (it can take
-a while; later runs start in seconds).
-"""
-
 from __future__ import annotations
 
 import json
@@ -69,7 +39,7 @@ SIFT_EDGE = 20
 N_WORDS = 64
 PCA_DIMS = 256
 
-# -- the map (lengths in camera heights, "h")
+#  the map (lengths in camera heights, "h")
 MAX_RANGE = 5.0  # scan points farther than this are too coarse to use
 GRID_RES = 0.04
 LOOP_CANDIDATES = 8  # VLAD neighbours checked per frame
@@ -81,17 +51,16 @@ MATCH_BAD = 0.075
 FIELD_SPAN = 10  # neighbouring exploration frames whose walls join a reference frame's
 STAGE_VERSIONS = {"frames": 7, "columns": 1, "odometry": 9, "loops": 9, "graph": 5, "consistent": 4}
 
-# -- guidance
-LOOKAHEAD = 1.2  # camera heights
-LOOKAHEAD_MAX = 4.0  # aim this far along the route when the straight line there is clear
+
+LOOKAHEAD = 1.2  
+LOOKAHEAD_MAX = 4.0  
 LOOKAHEADS = (4.0, 3.2, 2.5, 2.0, 1.5, 1.1, 0.8, 0.5)
-# Half-width of the lane the robot needs (camera heights): the same for "can I drive straight
-# to that point" and "is the wall ahead too close", or the two disagree and undo each other.
+
 CLEAR_RADIUS = 0.32
-GRID_EXT = 3.6  # the local plan covers this far around the robot (camera heights)
+GRID_EXT = 3.6  # the local plan covers this far around the robot 
 GRID_CELL = 0.08
-GOAL_MIN_FRAMES = 2  # exploration frames that must agree on where the goal is
-ROUTE_COMMIT = True  # keep the chosen route unless another is clearly better for a while
+GOAL_MIN_FRAMES = 2  
+ROUTE_COMMIT = True  
 
 GREEN = (76, 209, 132)
 ORANGE = (245, 177, 76)
@@ -100,8 +69,6 @@ PURPLE = (178, 140, 255)
 RED = (240, 90, 90)
 
 
-
-# ---------------------------------------------------------------------------- helpers
 
 
 def norm_action(names) -> str | None:
@@ -146,32 +113,28 @@ def find_intrinsics(camera) -> np.ndarray | None:
     return None
 
 
-# ---------------------------------------------------------------------------- vision
+
 
 
 @dataclass
 class Feat:
-    pts: np.ndarray  # (n, 2) float32 pixel coordinates
-    des: np.ndarray  # (n, 128) float32 RootSIFT
+    pts: np.ndarray  
+    des: np.ndarray  
 
 
 @dataclass
 class Rel:
     """How view B sits relative to view A (both on the robot's plane, same camera height)."""
 
-    n: int  # geometric inliers
-    yaw: float  # deg; turn this far LEFT (+) from A's heading to face B's heading
-    offset: float  # |A-B distance| / distance of the shared points (0: same spot)
-    depth: float  # D_A / D_B over shared points (>1: A is farther from them); nan if unknown
-    to_b: np.ndarray  # unit direction from A's camera to B's, A's frame (x right, z forward)
-    span: float  # horizontal extent of the inliers, fraction of image width
+    n: int 
+    yaw: float  
+    offset: float  
+    depth: float 
+    to_b: np.ndarray  
+    span: float 
 
 
 class Vision:
-    """Matching and two-view geometry specialised to this robot: it only yaws and slides on
-    the floor, and its camera height never changes. That makes the essential matrix planar
-    (4 entries, 3-point RANSAC) and makes tan(elevation) a per-point depth ratio, which
-    pins down yaw and travel direction where the general 5-point solver is degenerate."""
 
     def __init__(self, K: np.ndarray = DEFAULT_K, width: int = WIDTH) -> None:
         self.sift = cv2.SIFT_create(nfeatures=N_FEATURES, contrastThreshold=SIFT_CONTRAST,
@@ -188,8 +151,7 @@ class Vision:
         self.width = width
 
     def features(self, image: np.ndarray) -> Feat:
-        """RootSIFT on a 2x upsampled image with a low contrast threshold: the maze textures
-        are smooth and dark, and default SIFT finds too few repeatable points on them."""
+
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
         big = cv2.resize(gray, None, fx=UPSAMPLE, fy=UPSAMPLE, interpolation=cv2.INTER_LINEAR)
         kps, des = self.sift.detectAndCompute(big, None)
@@ -197,7 +159,7 @@ class Vision:
             return Feat(np.zeros((0, 2), np.float32), np.zeros((0, 128), np.float32))
         pts = np.array([k.pt for k in kps], np.float32)
         pts = (pts + 0.5) / UPSAMPLE - 0.5
-        # SIFT repeats a keypoint once per dominant orientation: keep one per location
+ 
         _, keep = np.unique(np.round(pts, 1), axis=0, return_index=True)
         keep = np.sort(keep)
         des = np.sqrt(des / (des.sum(axis=1, keepdims=True) + 1e-7)).astype(np.float32)
@@ -272,7 +234,7 @@ class Vision:
             wx = r * ub[:, 0] - (c * ua[:, 0] + s * ua[:, 1])
             wz = r * ub[:, 1] - (-s * ua[:, 0] + c * ua[:, 1])
             wt = np.broadcast_to(1.0 / sig**2, wx.shape).copy()
-            for _ in range(4):  # robust principal direction (Cauchy-weighted)
+            for _ in range(4): 
                 sxx = (wt * wx * wx).sum(1)
                 szz = (wt * wz * wz).sum(1)
                 sxz = (wt * wx * wz).sum(1)
@@ -298,7 +260,7 @@ class Vision:
         t = np.array([tx[k], tz[k]]) * major[k]  # A's centre in B's frame (x, z)
         c, s = math.cos(yaw), math.sin(yaw)
         to_b = np.array([-(c * t[0] - s * t[1]), 0.0, -(s * t[0] + c * t[1])])
-        if offset < 0.01:  # no measurable travel: the direction means nothing
+        if offset < 0.01: 
             to_b = np.zeros(3)
         return yaw, to_b, offset
 
@@ -319,7 +281,7 @@ class Vision:
         ok = (np.abs(te_a) > 0.06) & (np.abs(te_b) > 0.06) & (np.sign(te_a) == np.sign(te_b))
         depth = float(np.median(te_b[ok] / te_a[ok])) if ok.sum() >= 6 else float("nan")
         solved = self._planar_pose(az_a, te_a, az_b, te_b)
-        if solved is None:  # nearly everything on the horizon: treat as a pure turn
+        if solved is None:  
             shift = az_b - az_a
             yaw = float(np.median(shift))
             offset = float(np.median(np.abs(shift - yaw)))
@@ -375,13 +337,13 @@ class GlobalDescriptor:
         return z / np.maximum(np.linalg.norm(z, axis=1, keepdims=True), 1e-12)
 
 
-# ---------------------------------------------------------------------------- the index
+
 
 
 @dataclass
 class DBFrame:
     path: Path
-    action: str | None  # the move recorded with this frame
+    action: str | None 
     traj: int
 
 
@@ -411,10 +373,6 @@ def load_frames(data_dir: Path) -> list[DBFrame]:
     return frames
 
 
-# The map's windows count exploration frames (TEMPORAL_EXCLUDE, FIELD_SPAN, the route and
-# watchdog windows, the loop-closure bundles), and they were tuned on drives recorded at five
-# ticks per frame. A drive recorded at one tick per frame makes each of them cover a fifth of
-# the ground: such data is thinned back to about this spacing.
 FRAME_TICKS = 5
 
 
@@ -438,9 +396,7 @@ def ticks_per_frame(frames: list[DBFrame], f: float = DEFAULT_K[0, 0], max_pairs
 
 
 def thin_frames(frames: list[DBFrame], stride: int) -> list[DBFrame]:
-    """Every stride-th frame of each drive (and its last). A kept frame's move is the move of
-    every frame since the previous kept one, or None where the drive changed moves in between,
-    so the checks that read moves (pure turns, straight drives) only see pure ones."""
+
     out: list[DBFrame] = []
     start = 0
     while start < len(frames):
@@ -460,10 +416,6 @@ def thin_frames(frames: list[DBFrame], stride: int) -> list[DBFrame]:
 
 
 
-
-
-
-# ---------------------------------------------------------------------------- the range scanner
 
 
 def wrap_rad(a):
@@ -502,10 +454,6 @@ def in_frame(pts: np.ndarray, dx: float, dz: float, dth: float) -> np.ndarray:
 
 
 class Scanner:
-    """A range scan from one image. The floor is drawn in a couple of flat colours and the sky
-    in white; the camera is level at a fixed height h. In each column the lowest non-floor
-    pixel is the foot of the nearest wall: its depth is f*h/(row - cy). When the foot is below
-    the image, the wall's top edge gives it instead: (H_wall - h)*f/(cy - row)."""
 
     def __init__(self, K: np.ndarray = DEFAULT_K) -> None:
         self.floor = np.array([[219, 181, 157], [232, 232, 232]], np.int16)
@@ -579,10 +527,7 @@ class Scanner:
         return bottom, top
 
     def camera_height(self, img: np.ndarray) -> float | None:
-        """The height of the camera that took img, in the robot camera's heights. In a column
-        that shows both the wall's foot and top, (cy - top) / (foot - cy) = (H_wall - h) / h,
-        whatever the wall's distance; the median over the columns gives h. The goal photos
-        are not always taken at the robot's camera height."""
+
         H = img.shape[0]
         b, t = self.rows(img)
         b = b.astype(np.float64)
@@ -594,9 +539,7 @@ class Scanner:
         return (1.0 + self.top_ratio) / (1.0 + q)
 
     def relevel(self, img: np.ndarray, s: float) -> np.ndarray:
-        """img as the robot's camera would see it from the same spot, when img was taken at s
-        robot-camera heights. The walls are vertical planes, so a change of camera height only
-        slides each column's wall up or down, by (1 - s) / s * (foot row - cy) pixels."""
+
         H, W = img.shape[:2]
         b, t = self.rows(img)
         b = b.astype(np.float64)
@@ -672,10 +615,7 @@ def rigid_2d(A: np.ndarray, B: np.ndarray, w: np.ndarray | None = None):
 
 def relate_metric(vision, fa, ca: dict, fb, cb: dict, scanner, min_inliers: int = 10,
                   rng=None):
-    """Where frame B's robot stands in frame A's (dx right, dz forward, dth left): matched
-    RootSIFT features placed on the floor plane by their column's wall depth, then a 2-point
-    RANSAC rigid fit. Texture identity makes it immune to the maze's repetitive geometry.
-    Returns (n_inliers, (dx, dz, dth), rms) or None."""
+
     ia, ib = vision.match(fa, fb)
     if len(ia) < min_inliers:
         return None
@@ -712,8 +652,7 @@ def relate_metric(vision, fa, ca: dict, fb, cb: dict, scanner, min_inliers: int 
         if inl.sum() < min_inliers:
             return None
     rms = float(np.sqrt(np.mean(res[inl] ** 2)))
-    # how far the matched features reach along the walls (10th..90th percentile on the main
-    # axis): one repeated wall panel cannot fake a wide spread
+
     P = Pa[inl]
     if len(P) > 3:
         c = P - P.mean(0)
@@ -726,7 +665,6 @@ def relate_metric(vision, fa, ca: dict, fb, cb: dict, scanner, min_inliers: int 
 
 
 class LocalField:
-    """Distance field of one scan in its own frame, for scan-to-scan alignment."""
 
     RES = 0.02
     EXT = 6.0
@@ -747,11 +685,7 @@ class LocalField:
 
 def correlate(lookup, pts, sig, pose0, yaws_deg, trans, step, cap=0.15, frame=False,
               refine=True, prior=(0.0, 0.0)):
-    """Correlative scan matching: the pose near pose0 whose transformed scan sits closest to
-    the walls in `lookup`. frame=True: pose0/pose are (dx, dz, dth) in the reference scan's
-    frame; otherwise world poses (x, y, th). prior = (per h^2, per rad^2) pulls the result
-    towards pose0 where the walls leave it free (a straight corridor says nothing about how
-    far along it you are). Returns (cost, pose), cost without the prior."""
+
     if len(pts) < 15:
         return (np.inf, pose0)
     w = 1.0 / (sig + 0.02)
@@ -793,7 +727,6 @@ def correlate(lookup, pts, sig, pose0, yaws_deg, trans, step, cap=0.15, frame=Fa
 
 
 def align_scans(pa, pb, sig_b, yaw_deg=None, yaw_win=4.0, trans=1.0, step=0.04, field=None):
-    """Pose of scan b's robot in scan a's frame: (cost, (dx, dz, dth_rad))."""
     field = field or LocalField(pa)
     yaws = (np.arange(-50.0, 50.1, 2.0) if yaw_deg is None
             else yaw_deg + np.arange(-yaw_win, yaw_win + 1e-9, 1.0))
@@ -801,14 +734,12 @@ def align_scans(pa, pb, sig_b, yaw_deg=None, yaw_win=4.0, trans=1.0, step=0.04, 
 
 
 def fcompose(a, b):
-    """Frame-relative poses (dx right, dz forward, dth left): b given in a's frame, a in some
     frame F -> b in F."""
     c, s = math.cos(a[2]), math.sin(a[2])
     return (a[0] + c * b[0] - s * b[1], a[1] + s * b[0] + c * b[1], a[2] + b[2])
 
 
 def finv(a):
-    """The inverse frame-relative pose: where F sits in a's frame."""
     c, s = math.cos(a[2]), math.sin(a[2])
     return (-(c * a[0] + s * a[1]), -(-s * a[0] + c * a[1]), -a[2])
 
@@ -816,7 +747,6 @@ def finv(a):
 
 
 class Index:
-    """Everything built from the exploration data, cached stage by stage."""
 
     def __init__(self, data_dir: Path, vision: Vision, scanner: Scanner, cache_dir: Path) -> None:
         self.frames = load_frames(data_dir)
@@ -850,7 +780,6 @@ class Index:
         cached("graph", lambda: self._build_graph(vision, scanner))
         cached("consistent", self._consistent_loops)
 
-    # -- per frame
 
     def _extract(self, vision: Vision, scanner: Scanner) -> dict:
         sample = [cv2.imread(str(self.frames[i].path))
@@ -898,9 +827,6 @@ class Index:
 
     def _relate(self, vision: Vision, scanner: Scanner, i: int, j: int, free: bool,
                 min_inliers: int = 10) -> list:
-        """Where frame j's robot stands in frame i's: SIFT features placed on the floor by their
-        wall's depth give a metric 2-point RANSAC fit, polished by scan alignment. Without
-        enough features (and if free=True), a free scan alignment is the fallback."""
         pa, pb, sb = self.scans[i], self.scans[j], self.sigs[j]
         cands = []
         if len(pa) < 15 or len(pb) < 15:
@@ -923,7 +849,6 @@ class Index:
 
     @staticmethod
     def pick(cands: list):
-        """The feature fit, unless it is weak and a free scan alignment fits clearly better."""
         if not cands:
             return None
         metric = [c for c in cands if c[2] == "metric"]
@@ -932,7 +857,6 @@ class Index:
             return metric[0]
         return free[0]
 
-    # -- loop closures
 
     def _loops(self, vision: Vision, scanner: Scanner) -> dict:
         n = self.n
@@ -962,13 +886,6 @@ class Index:
     # -- the map
 
     def _consistent_loops(self, window: int = 15, min_bundle: int = 3) -> dict:
-        """Drop loop closures the rest of the graph contradicts. Look-alike walls can fool
-        several neighbouring frames at once, so closures are first grouped into bundles (nearby
-        frames on both drives, consistent with each other through odometry). For each bundle,
-        the best other way through the graph between its two ends must land where the bundle
-        says, within 1 h + 10 % of that way's length. The worst offender goes first, then
-        the rest are checked again: one wrong bundle can make a right one look wrong. Bundles
-        of fewer than three closures are dropped when the graph joins their ends anyway."""
         E = dict(self.edges)
         n = self.n
         loops = [(u, v, T) for (u, v), (T, c, kind) in E.items() if kind == "loop" and u < v]
@@ -1030,8 +947,6 @@ class Index:
                 E.pop((u, v), None)
                 E.pop((v, u), None)
 
-        # 1. lone closures the graph does not need: a true revisit is seen from many frames in
-        #    a row, a look-alike often from one or two
         for b in [b for b, m in bundles.items() if len(m) < min_bundle]:
             u, v, _ = loops[bundles[b][0]]
             dist = dijkstra(graph_without(bundles[b]), indices=u, limit=np.inf)
@@ -1097,11 +1012,7 @@ class Index:
                     straight.append(d)
                 elif label in ("LEFT", "RIGHT") and d < 0.08:
                     turning.append(deg)
-        # Loop closures are where look-alikes hide: the same wall texture can appear twice in
-        # the maze. A true closure (1) has its matched features spread over more than one wall
-        # panel, and (2) still holds from where the robot stood a little earlier and later on
-        # either drive (moved >= 0.6 h or turned >= 35 deg, so it sees other walls): fits from
-        # there must land where odometry + closure predict, at least twice.
+
         def far_neighbours(i):
             out = []
             for d in (1, -1):
@@ -1158,10 +1069,6 @@ class Index:
 
 
 
-
-# ---------------------------------------------------------------------------- the agent
-
-
 class NavCore(Agent):
     def __init__(self, data_dir: Path, cache_dir: Path | None = None) -> None:
         self.data_dir = Path(data_dir)
@@ -1182,16 +1089,7 @@ class NavCore(Agent):
         self._reset_session()
 
     def _repair_map(self) -> None:
-        """Two fixes to the map from the drives' own records (in memory; the cache is kept).
 
-        1. Turns on the spot: where a drive was turning the same way before and after a frame,
-           the link between them is a pure turn of the usual size. Scan matching sometimes
-           fits such a pair with a made-up move and a turn the wrong way; tracking across that
-           link then loses the heading.
-        2. Out and back: a drive that goes into a dead end and comes back passes the same spot
-           twice facing opposite ways. Those views do not match, so nothing joins them, and
-           the cheapest route drives the dead end in and out. Odometry along one drive is
-           accurate over a few dozen frames: join the two passes where it says they meet."""
         idx = self.index
         E = idx.edges
         label = [f.action for f in idx.frames]
@@ -1241,7 +1139,6 @@ class NavCore(Agent):
             print(f"map: {fixed} turn-on-the-spot link(s) corrected, {added} out-and-back "
                   f"shortcut(s) added")
 
-    # -- Agent hooks
 
     def setup(self, info: SessionInfo) -> None:
         self._reset_session()
@@ -1289,7 +1186,6 @@ class NavCore(Agent):
     def panel(self) -> list:
         return self._panel
 
-    # -- session state
 
     def _reset_session(self) -> None:
         self.targets: list[np.ndarray] = []
@@ -1361,13 +1257,9 @@ class NavCore(Agent):
             except (TypeError, ValueError):
                 pass
 
-    # -- the goal
 
     def _locate_goal(self) -> None:
         idx = self.index
-        # The goal photos may come from a camera at another height than the robot's: wall
-        # depths read from the floor line would all be off by that ratio, and the views would
-        # not match the exploration frames. Measure each photo's camera height and re-level it.
         level = []
         heights = []
         for t in self.targets[:4]:
@@ -1415,9 +1307,6 @@ class NavCore(Agent):
                         try_frame(k, v)
         print("goal photos vs exploration frames, best feature fits: "
               + ", ".join(f"{VIEW_NAMES[k]} {best_per_view[k]}" for k in range(4)))
-        # The frames must agree on one goal: keep the largest group that agrees (positions
-        # through the graph). One match nobody confirms is not trusted: repeated wall textures
-        # make look-alikes, and a wrong goal sends you somewhere confidently wrong.
         best_group: dict[int, tuple] = {}
         for anchor in sorted(sink, key=lambda j: -support[j])[:12]:
             group = {anchor: sink[anchor]}
@@ -1447,13 +1336,6 @@ class NavCore(Agent):
 
     def _consensus_goal(self, group: dict[int, tuple], support: dict[int, int],
                         radius: float = 3.0, max_hops: int = 25) -> dict[int, tuple]:
-        """One goal from the frames that agree, then handed to the frames around it.
-
-        Each matching frame measures the goal on its own, with an error that grows with its
-        distance from the goal; averaging them (closer and better-supported frames weigh
-        more) gives one estimate instead of one per frame. Frames near that goal that did
-        not see it (passing at another angle) get it through the graph, so a route can end
-        on the exploration frame closest to the goal, not on one that saw it from afar."""
         anchor = max(group, key=lambda j: support.get(j, 0))
         xs, ys, cs, ss, ws = [], [], [], [], []
         for j, g in group.items():
@@ -1490,8 +1372,7 @@ class NavCore(Agent):
         return out
 
     def _sees_through(self, v: int, g, radius: float = 0.3) -> bool:
-        """No wall known around frame v (its walls and its drive neighbours') lies on the
-        straight line from v to the point g."""
+        
         pts = self._local_walls(v)
         L = math.hypot(g[0], g[1])
         if L < 1e-6 or not len(pts):
@@ -1512,8 +1393,7 @@ class NavCore(Agent):
         return self.adj[u] + [v for v in extra if (u, v) in self.live_edges]
 
     def _add_live_edge(self, u: int, v: int, T) -> None:
-        """A link measured while driving between two exploration frames the map did not join
-        (seen from the same spot): routes from both now meet."""
+        
         if u == v or self._edge(u, v) is not None:
             return
         self.live_edges[(u, v)] = (T, 0.0, "live")
@@ -1560,14 +1440,11 @@ class NavCore(Agent):
         self.dist, self.next = dist, pred
 
     def _price(self, T, kind) -> float:
-        """Route cost in ticks: distance only, plus a tie-breaking hint of turning. The robot
-        turns freely, and costs that depend on which way an exploration frame happened to face
-        would make the best route flip while you turn on the spot."""
         return (math.hypot(T[0], T[1]) / self.d_tick
                 + 0.1 * abs(math.degrees(wrap_rad(T[2]))) / TICK_DEG
                 + (8.0 if kind == "drive?" else 0.0))
 
-    # -- where am I
+
 
     def _field(self, u: int) -> LocalField:
         f = self._fields.get(u)
@@ -1579,10 +1456,6 @@ class NavCore(Agent):
         return f
 
     def _local_walls(self, u: int) -> np.ndarray:
-        """The walls around frame u, in its frame: its own scan plus the scans of the frames
-        just before and after it on the same drive (FIELD_SPAN each way). One frame sees only
-        what lies ahead of it; driving the other way down the same corridor you see walls that
-        only its neighbours saw, and tracking against it alone would fail."""
         scans = self.index.scans
         parts = [scans[u]]
         for step in (1, -1):
@@ -1600,7 +1473,6 @@ class NavCore(Agent):
         return np.concatenate(parts, 0) if len(parts) > 1 else parts[0]
 
     def _motion(self):
-        """What the keys pressed since the last frame did, in the robot's old frame."""
         p = (0.0, 0.0, 0.0)
         fwd = turn = 0
         for bits, ticks in self._pending:
@@ -1689,8 +1561,6 @@ class NavCore(Agent):
         self._panel = self._render_panel()
 
     def _switch_reference(self) -> None:
-        """Track against whichever nearby exploration frame stands closest to the robot and
-        faces the same way (its scan overlaps ours the most)."""
         u = self.ref
         # Prefer frames of the route being followed: where several drives cross, hopping to
         # another drive's frame can lose the place on the route and re-plan from there.
@@ -1713,8 +1583,6 @@ class NavCore(Agent):
         return math.hypot(T[0], T[1]) + 0.6 * abs(wrap_rad(T[2]))
 
     def _anchor(self, feat, cols, pts, sig, lost: bool) -> None:
-        """Re-measure the pose with features: the reference frame and its neighbours, or the
-        best appearance matches when lost."""
         idx = self.index
         if self.ref is not None and not lost:
             cands = [self.ref] + sorted(self._nbrs(self.ref), key=lambda v: self._ref_score(
@@ -1764,9 +1632,6 @@ class NavCore(Agent):
         if best is not None:
             _, j, T, cost = best
             if lost and self.ref is not None and self._lost_here_contradicts(j, T):
-                # we were lost after following the route, and the map puts the place we found
-                # far from where we believed we were: a loop closure we crossed recently was
-                # probably a look-alike. Do not route through it again.
                 recent = [(u, v) for t, u, v in self._crossed if self._tick - t < 120]
                 if recent:
                     for u, v in recent:
@@ -1787,9 +1652,6 @@ class NavCore(Agent):
             self._switch_reference()
 
     def _lost_here_contradicts(self, j: int, T) -> bool:
-        """Re-localised at frame j (robot at T in it) after being lost: does the map put j far
-        from where we believed we were? Only then is a look-alike link to blame; being lost
-        for a few frames in the right place (a turn the camera could not follow) is not."""
         rp = self._relative_pose(self.ref, j, max_hops=40)
         if rp is None:
             return True  # a jump the map cannot explain
@@ -1797,16 +1659,13 @@ class NavCore(Agent):
         return math.hypot(believed[0] - T[0], believed[1] - T[1]) > 3.0
 
     def _pose_of(self, j: int):
-        """Pose of frame j in the current reference frame (j a neighbour or the frame itself)."""
+        
         if j == self.ref:
             return (0.0, 0.0, 0.0)
         e = self._edge(self.ref, j)
         return None if e is None else e[0]
 
     def _look_for_goal(self, feat, cols) -> None:
-        """Compare the view with the goal photos. A match is believed only if it agrees with
-        where the graph puts the goal, or, when the graph has no goal, with the previous match
-        (carried along with your motion): look-alike walls make single matches unreliable."""
         best = None
         for k, (tf, tc) in enumerate(zip(self.target_feats, self.target_cols)):
             m = relate_metric(self.vision, feat, cols, tf, tc, self.scanner, min_inliers=15)
@@ -1843,8 +1702,6 @@ class NavCore(Agent):
                 self._goal_anchor = (self.ref, fcompose(self.T, cand))
 
     def _anchored_goal(self):
-        """The last photo-confirmed goal, carried through the map from the frame it was seen
-        from (accurate over a few frames, unlike dead reckoning over many moves)."""
         if self._goal_anchor is None or self.ref is None:
             return None
         a, g = self._goal_anchor
@@ -1858,8 +1715,7 @@ class NavCore(Agent):
         return fcompose(finv(self.T), fcompose(T, g))
 
     def _goal_estimate(self):
-        """The goal pose in the robot frame: measured from the photos when fresh, else through
-        the graph from the reference frame."""
+       
         if self.goal_direct is not None and (self._goal_age <= 6
                                              or (self._on_spot and self._goal_age <= 40)):
             return self.goal_direct  # turning on the spot carries it along accurately
@@ -1875,11 +1731,7 @@ class NavCore(Agent):
         return None
 
     def _route_start(self):
-        """Where the robot stands on the route it follows: (frame, robot pose in that frame).
-        Route commitment: once a route is chosen it is kept, and the robot's place along it is
-        tracked, until another route is clearly cheaper for several frames in a row, the route
-        can no longer be found near the robot, or the no-progress check drops it. Re-choosing
-        the cheapest route every frame makes the hint flip at junctions."""
+        
         if self._route_memo is not None and self._route_memo[0] == (self.ref, self._tick):
             return self._route_memo[1]
         c_best, v_best, T_best = self._best_route()
@@ -1906,7 +1758,7 @@ class NavCore(Agent):
         return out
 
     def _to_go(self, u: int) -> float:
-        """Cost from frame u to the goal along the route the robot follows."""
+       
         if self._P and self._k < len(self._P) and self._P[self._k] == u:
             return float(self._cum[self._k])
         return float(self.dist[u])
@@ -1935,8 +1787,7 @@ class NavCore(Agent):
         self._cum = np.cumsum(np.array(cost)[::-1])[::-1]
 
     def _locate_on_route(self):
-        """The committed route's frame nearest the robot, among the next stretch of the route,
-        found through the graph from the reference frame (three hops): (index, pose in it)."""
+       
         lo = max(0, self._k - 3)
         window = {v: i for i, v in enumerate(self._P[lo:self._k + 25], start=lo)}
         seen = {self.ref: (0.0, 0.0, 0.0)}
@@ -1962,8 +1813,6 @@ class NavCore(Agent):
         return None if best is None else (best[1], best[2])
 
     def _best_route(self):
-        """Among the frames within two hops of the reference, the one that makes robot ->
-        frame -> goal cheapest: (cost, frame, robot pose in that frame)."""
         cand: dict[int, tuple] = {}
         seen = {self.ref: (0.0, 0.0, 0.0)}
         frontier = [self.ref]
@@ -1988,8 +1837,6 @@ class NavCore(Agent):
         return best if best is not None else (np.inf, self.ref, self.T)
 
     def _path_nodes(self, u: int, max_hops: int):
-        """[(node, pose in u's frame)] along the route, ending with ("goal", pose): the committed
-        route when u is the robot's place on it, else the cheapest route from u."""
         if self._P and self._k < len(self._P) and self._P[self._k] == u:
             out, pose = [], (0.0, 0.0, 0.0)
             for a, b in zip(self._P[self._k:self._k + max_hops], self._P[self._k + 1:]):
@@ -2014,8 +1861,6 @@ class NavCore(Agent):
             out.append((w, pose))
             v = w
         return out
-
-    # -- what to do next
 
     def _decide(self, status: str) -> dict:
         if self.ref is None:
@@ -2047,18 +1892,11 @@ class NavCore(Agent):
         if self._blocked >= 2:
             detail.append("not moving: a wall is in the way, follow the turn hint")
 
-        # On the goal spot you only turn: stay in that mode until you are clearly off the spot
-        # (hysteresis), or the hint flips between "turn to the goal heading" and "drive to the
-        # goal position" while turning on the spot shifts the estimate by a hair.
         tol = max(1.2 * self.d_tick, 0.12)
         self._on_spot = gdist < (2.5 * tol if self._on_spot else tol)
         if self._on_spot:
             herr = math.degrees(wrap_rad(goal[2]))
             n = int(round(abs(herr) / TICK_DEG))
-            # Check in only on a fresh match of the live view with goal photo 0 (the view you
-            # must arrive with): facing the goal heading it is the most precise measure there
-            # is (about a centimetre); anything older or from another view can be off by more
-            # than the 0.1 m that the top distance score allows.
             confirmed = (not self.target_feats or (self.goal_direct is not None
                                                    and self._goal_age == 0
                                                    and self._goal_view[0] == VIEW_NAMES[0]))
@@ -2111,16 +1949,11 @@ class NavCore(Agent):
                 "text": f"FORWARD + {key} together, {n_arc} ticks", "detail": detail}
 
     def _steady(self, target: np.ndarray) -> np.ndarray:
-        """The aim point, carried along with your own motion; a sudden jump (the reference
-        frame changed) is adopted only once the next frame confirms it."""
         prev = self._aim_prev
         if prev is not None and self._motion_last is not None:
             prev = np.array(fcompose(finv(self._motion_last), (prev[0], prev[1], 0.0))[:2])
         ref_changed = self._aim_ref is not None and self.ref != self._aim_ref
         self._aim_ref = self.ref
-        # Hysteresis: a new aim in a very different direction replaces the old one only if
-        # the old one can no longer be driven to. Turning reveals walls and hides others, and
-        # a plan remade from each view can flip from one side to the other and back.
         if prev is not None and self._stick < 3 and prev[1] > 0.3 and np.linalg.norm(prev) > 0.5:
             a_new = math.atan2(target[0], target[1])
             a_old = math.atan2(prev[0], prev[1])
@@ -2143,9 +1976,6 @@ class NavCore(Agent):
         return prev
 
     def _watchdog(self, u: int, cost: float) -> bool:
-        """If the cost to go has not dropped for a long while although you kept moving, the
-        route crosses something it cannot (a look-alike loop closure behind a wall): ban the
-        loop closures just ahead and re-plan."""
         if not np.isfinite(cost):
             return False
         if cost < self._best_cost - 3.0:
@@ -2174,9 +2004,6 @@ class NavCore(Agent):
         return False
 
     def _drop_sink_ahead(self, path, ahead) -> int:
-        """The route ahead ends with the straight last link from an exploration frame to the
-        goal, and the robot makes no progress: that link probably crosses a wall. Stop ending
-        routes at that frame (as long as other frames still see the goal)."""
         if not path or path[-1][0] != "goal" or self._on_spot:
             return 0
         last = ahead[-1]
@@ -2186,9 +2013,6 @@ class NavCore(Agent):
         return 0
 
     def _aim(self, goal, gdist):
-        """Pure pursuit along the route, in the robot frame (x right, z forward): the point
-        LOOKAHEAD along the route, pulled in until the straight line to it clears the walls
-        the camera sees now."""
         u_route, T_route = self._route_start()
         path = self._path_nodes(u_route, 300)
         to_robot = finv(T_route)
@@ -2197,10 +2021,6 @@ class NavCore(Agent):
             pts.append(goal[:2])
         P = np.array(pts, float)
         self._path_robot = P
-        # The exploration drives weave and turn on the spot; following every frame copies
-        # that weaving. Instead aim at the farthest route point that can be driven to in a
-        # straight line: clear of the walls seen now and of the walls the exploration frames
-        # along that stretch saw (the camera sees only what is in front of it).
         walls = self._route_walls(path, to_robot)
         loc = self._ref_walls()
         self._aim_walls = np.concatenate([walls, loc], 0) if len(loc) else walls
@@ -2241,9 +2061,7 @@ class NavCore(Agent):
             tgt = at(L)
             if np.linalg.norm(tgt) > 0.25 and self._clear(tgt, walls):
                 return tgt
-        # nothing along the route can be reached in a straight line (the robot stands beside
-        # the route, a corner in between): plan the way round on a local grid, else step back
-        # onto the route at its nearest point
+
         planned = self._grid_aim(poly, cum, walls)
         if planned is not None:
             return planned
@@ -2253,12 +2071,6 @@ class NavCore(Agent):
 
     def _grid_aim(self, poly: np.ndarray, cum: np.ndarray, walls: np.ndarray,
                   ext: float = GRID_EXT, res: float = GRID_CELL):
-        """A local plan around the robot: on an occupancy grid of the walls known nearby
-        (seen now, and seen by the exploration frames around here and along the route),
-        inflated by the robot's half-width, find the cheapest way onto the route counting
-        the distance through the grid plus what is left of the route from where it joins,
-        and aim at the farthest point of that way in direct line of sight. Handles corners
-        and a robot standing off the route, where straight lines to the route hit walls."""
         n = int(round(2 * ext / res)) + 1
         loc = self._ref_walls()
         pts = np.concatenate([walls, loc], 0) if len(loc) else walls
@@ -2314,9 +2126,6 @@ class NavCore(Agent):
         while chain[-1] != start and pred[chain[-1]] >= 0:
             chain.append(int(pred[chain[-1]]))
         chain = chain[::-1]
-        # the farthest cell on that way the robot can drive to in a straight line, and whose
-        # line the camera can check or which lies on the route (elsewhere "free" may only
-        # mean "never seen", and the plan would flip as each turn reveals walls)
         aim = None
         for cell in chain[1:]:
             ci, cj = divmod(cell, n)
@@ -2357,8 +2166,6 @@ class NavCore(Agent):
         return in_frame(w, *finv(self.T)) if len(w) else w
 
     def _route_walls(self, path, to_robot, reach: float = 6.0) -> np.ndarray:
-        """Walls near the next stretch of the route, in the robot frame: the scans of the
-        route's exploration frames within `reach` camera heights, plus the live scan."""
         parts = [self._scan[0]]
         prev, run = None, 0.0
         for v, p in path:
@@ -2389,7 +2196,6 @@ class NavCore(Agent):
         hit = (along > 0) & (along < L + radius) & (perp < radius)
         return not bool(hit.any())
 
-    # -- display
 
     def _render_panel(self) -> list:
         s = self.suggestion or {}
@@ -2400,8 +2206,7 @@ class NavCore(Agent):
         return tiles
 
     def _radar(self) -> np.ndarray:
-        """Top-down view around the robot (forward is up): the walls seen now (green), the
-        walls of the next frames on the route (grey), the route, the aim point and the goal."""
+
         H, W = 240, 320
         scale = 45.0  # px per camera height
         img = np.full((H, W, 3), 245, np.uint8)
@@ -2470,39 +2275,25 @@ class NavCore(Agent):
 def _mode_colour(mode: str | None) -> tuple[int, int, int]:
     return {"route": BLUE, "home": PURPLE, "checkin": GREEN, "lost": RED}.get(mode or "", BLUE)
 
-
-# ---------------------------------------------------------------------------- autonomy
-
-# Moves are sent in bursts: (Action, n) holds a move for n ticks in one round trip. Every
-# tick still counts as a step, so bursts save time, not score; they are kept short enough
-# that the scan matcher can still follow the motion between two frames.
 MAX_FWD_BURST = 6
 MAX_FWD_BURST_WEAK = 3  # while the view fits the map poorly
 MAX_TURN_BURST = 8  # 27.5 deg
 MAX_ARC_BURST = 4
 
-# Spinning: lots of turning, almost no driving, over the last SPIN_WINDOW ticks.
+
 SPIN_WINDOW = 140
 SPIN_TURN_TICKS = 105  # one full turn
 SPIN_FWD_TICKS = 14
 SPIN_REVERSALS = 6  # or the turn direction keeps flipping
 LOST_TURN_TICKS = 110  # a full turn without finding the map: go somewhere else and look again
 ESCAPE_DRIVE_TICKS = 14
-# The robot stops with the wall ahead at ~0.33 camera heights, and while it touches it a
-# commanded turn mostly does not happen; one tick back frees it.
+
 WALL_KEEP = 0.6  # stop driving this far (camera heights) from the wall ahead
 WALL_KEEP_HOME = 0.38  # near the goal, which may itself stand close to a wall
 WALL_TOUCH = 0.37  # closer than this the robot is touching: back off before turning
 
 
 class MyAgent(NavCore):
-    """Drives itself: perceive, plan, then send the next move as a short burst.
-
-    The navigation (scan matching against the exploration frames, the route graph, the goal
-    from the goal photos) is the same as in the assisted version; what is new is the control
-    on top of it: bursts sized to the move, a supervisor that notices spinning and escapes
-    toward open space, a search pattern when lost, and a check-in only after the goal photos
-    confirm the spot."""
 
     def _reset_session(self) -> None:
         super()._reset_session()
@@ -2520,7 +2311,6 @@ class MyAgent(NavCore):
             self._max_repeat = None
             self._max_steps = None
 
-    # -- Agent hooks
 
     def setup(self, info: SessionInfo) -> None:
         super().setup(info)
@@ -2595,7 +2385,6 @@ class MyAgent(NavCore):
             lines.append(f"(error: {self._error})")
         return lines
 
-    # -- control
 
     def _drive(self) -> tuple[int, int, str]:
         s = self.suggestion or {}
@@ -2667,7 +2456,6 @@ class MyAgent(NavCore):
         return L, 2, "unknown hint: turning a little"
 
     def _free_ahead(self, half_width: float = CLEAR_RADIUS) -> float:
-        """How far the live scan is free straight ahead, in a lane as wide as the robot."""
         pts = self._scan[0]
         if not len(pts):
             return MAX_RANGE
@@ -2696,8 +2484,6 @@ class MyAgent(NavCore):
         return fwd < SPIN_FWD_TICKS and (turn >= SPIN_TURN_TICKS or flips >= SPIN_REVERSALS)
 
     def _drop_route_ahead(self) -> None:
-        """The route we keep turning toward cannot be driven: drop the doubtful links on it
-        and choose afresh."""
         if self.ref is not None:
             path = self._path_nodes(self.ref, 12)
             ahead = [self.ref] + [w for w, _ in path if w != "goal"]
@@ -2716,7 +2502,6 @@ class MyAgent(NavCore):
         self._route_memo = None
         self._best_cost, self._best_tick = np.inf, self._tick
 
-    # -- escape: get away from a spot where the hint goes round in circles
 
     def _start_escape(self, why: str) -> tuple[int, int, str]:
         self.escapes += 1
@@ -2763,9 +2548,6 @@ class MyAgent(NavCore):
 
     def _open_heading(self, prefer: float | None = None,
                       need: float | None = None) -> tuple[float, float]:
-        """The direction (deg, + left) within the camera's view with the most free space ahead,
-        and how far it is free (camera heights). With prefer/need: the direction closest to
-        `prefer` among those free for at least `need`, if any."""
         pts = self._scan[0]
         options = []
         for deg in range(-50, 51, 5 if prefer is not None else 10):
@@ -2788,7 +2570,6 @@ class MyAgent(NavCore):
         return deg, free
 
 def _action(bits: int) -> Action:
-    """Build the move from the SDK's own flags (combinations such as FORWARD | LEFT are arcs)."""
     a = Action.IDLE
     for flag in (Action.FORWARD, Action.BACKWARD, Action.LEFT, Action.RIGHT):
         if bits & int(flag):
@@ -2802,9 +2583,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     challenge = cli.challenge(args)
     data = cli.exploration_data(args, args.data)
-    # Build the agent from the imported module, not from __main__: the cache pickles its
-    # classes by module name, and a cache written as "__main__" cannot be read by other
-    # scripts (diagnose_local.py) and vice versa -- each would rebuild it.
     import final_agent as _module
     agent = _module.MyAgent(data, Path("cache") / f"nav-{challenge.replace(':', '-')}")
     run(agent, challenge, **cli.run_options(args))
