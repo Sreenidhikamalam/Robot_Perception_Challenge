@@ -2453,6 +2453,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     challenge = cli.challenge(args)
     data = cli.exploration_data(args, args.data)
-    import final_agent_mt3 as _module
+    import final_agent_midterm as _module
     agent = _module.MyAgent(data, Path("cache") / f"nav-{challenge.replace(':', '-')}")
     run(agent, challenge, **cli.run_options(args))
