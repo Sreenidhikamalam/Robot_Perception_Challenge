@@ -28,16 +28,6 @@ Practice Large (41×41 maze, about 27,000 exploration images), online challenge 
 | ORB + BoW, run 1 | 10/10 | 572 | 1.00 | 1.2 cm | 0.2° | 372 ms |
 | ORB + BoW, run 2 | 10/10 | 748 | 1.00 | 1.4 cm | 0.7° | 187 ms |
 
-Local mazes (local simulator, 3 motion seeds each, points out of 10):
-
-| Agent | Maze 7 | Maze 12 | Maze 21 |
-|---|---|---|---|
-| v3 | 10, 10, 10 | 10, 10, 10 | 7, 7, 7 |
-| v5 | 10, 10, 10 | 10, 10, 10 | 7, 7, 7 |
-
-On maze 21 both agents reach the goal (about 1 cm, under 1°) but lose path-efficiency points:
-the exploration drives never travelled one short link near the goal, so the route through
-the exploration graph is a long detour.
 
 ## How it works (both agents)
 
@@ -123,10 +113,4 @@ exploration action labels were too coarse to build the map. On Practice Large th
 out the right size, but revisited areas were sometimes mapped twice, so the goal photos
 matched several places. It is kept for reference, not for the challenge.
 
-## Not in this repo
 
-`.env` (API key), exploration data (`data/`) and caches (`cache/`) are not committed.
-
-## AI tools
-
-Claude (Anthropic) was used to help write, debug and test the code, and to draft this README.
