@@ -46,6 +46,8 @@ TEMPORAL_EXCLUDE = 6
 MATCH_GOOD = 0.05
 MATCH_BAD = 0.075
 FIELD_SPAN = 10
+ROBUST_NOISE = 2.0
+ROBUST_GAIN = 0.06
 STAGE_VERSIONS = {"frames": 7, "columns": 1, "odometry": 9, "loops": 9, "graph": 5, "consistent": 4}
 
 LOOKAHEAD = 1.2
@@ -469,18 +471,45 @@ class Scanner:
         self.cy = float(info["cy"])
         self.top_ratio = float(info["top_ratio"])
 
+    def _photometry(self, img: np.ndarray):
+        H = img.shape[0]
+        band = img[max(int(self.cy) + 1, H - 40):]
+        med = cv2.medianBlur(band, 3)
+        noise = float(np.median(np.abs(band.astype(np.int16) - med.astype(np.int16)).max(2)))
+        px = med.reshape(-1, 3).astype(np.float32)
+        gains = []
+        for c in self.floor.astype(np.float32):
+            s = (px @ c) / float(c @ c)
+            fit = np.abs(px - s[:, None] * c[None, :]).max(1) <= 12 + 2 * noise
+            sel = fit & (s > 0.6) & (s < 1.5)
+            if sel.mean() > 0.05:
+                gains.append((sel.sum(), float(np.median(s[sel]))))
+        gain = max(gains)[1] if gains else 1.0
+        return noise, gain
+
     def rows(self, img: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         H = img.shape[0]
+        noise, gain = self._photometry(img)
+        clean = noise <= ROBUST_NOISE and abs(gain - 1.0) <= ROBUST_GAIN
+        if not clean:
+            img = cv2.medianBlur(img, 5)
         im = img.astype(np.int16)
+        tol = 16 if clean else int(round(16 + 3 * noise))
+        g = 1.0 if clean else gain
         floor = np.zeros(img.shape[:2], bool)
         for c in self.floor:
-            floor |= np.abs(im - c).max(2) <= 16
+            floor |= np.abs(im - np.round(c * g).astype(np.int16)).max(2) <= tol
         nf = ~floor
         nf = cv2.erode(nf.astype(np.uint8), np.ones((5, 1), np.uint8), anchor=(0, 4),
                        borderType=cv2.BORDER_CONSTANT, borderValue=0).astype(bool)
         nf[: int(self.cy) + 1] = True
         bottom = H - 1 - np.argmax(nf[::-1], axis=0)
-        ns = im.min(2) < 247
+        if clean:
+            sky_cut = 247
+        else:
+            sky = float(np.percentile(im[: max(2, int(self.cy) // 3)].min(2), 90))
+            sky_cut = min(247, sky - 8 - 3 * noise) if sky > 150 else 247
+        ns = im.min(2) < sky_cut
         ns[int(self.cy):] = True
         top = np.argmax(ns, axis=0)
         return bottom, top
@@ -1598,8 +1627,6 @@ class NavCore(Agent):
         return None if e is None else fcompose(finv(e), self.T)
 
     def _verify_anchor(self, j: int, T, feat, cols):
-        """A wall texture that is repeated elsewhere gives a confident but false fix. A true fix
-        is the same place seen from the frames next to j in the drive; a false one is not."""
         idx = self.index
         votes = []
         for d in (-2, 2, -4, 4, -1, 1):
@@ -1624,8 +1651,6 @@ class NavCore(Agent):
         return all(votes)
 
     def _far_from_belief(self, j: int, T) -> bool:
-        """A fix far from where the robot believed it was a moment ago needs strong evidence
-        (matches across more than one wall face): one wall face's texture is not unique."""
         if self.ref is None or self._tick - self._last_good_tick > 150:
             return False
         rp = self._relative_pose(self.ref, j, max_hops=40)
@@ -2022,9 +2047,6 @@ class NavCore(Agent):
         loc = self._ref_walls()
         self._aim_walls = np.concatenate([walls, loc], 0) if len(loc) else walls
         bearing = abs(math.degrees(math.atan2(-goal[0], goal[1])))
-        # straight at the goal only when nothing says a wall is in between: clear of the route's
-        # walls, the walls seen here and the current scan, and the route itself is not a long
-        # detour (a route much longer than the straight line means the goal is behind a wall)
         if gdist < LOOKAHEAD_MAX and bearing < 45.0 and self._clear(np.array(goal[:2]), self._aim_walls) \
                 and self._clear(np.array(goal[:2])) and not self._goal_behind_wall(u_route, T_route, gdist):
             return np.array(goal[:2])
@@ -2063,8 +2085,6 @@ class NavCore(Agent):
         return at(LOOKAHEADS[-1])
 
     def _goal_behind_wall(self, u_route, T_route, gdist) -> bool:
-        """True when the route to the goal is a clear detour compared with the straight line,
-        i.e. the goal is close but on the other side of a wall."""
         to_go = self._to_go(u_route)
         if not np.isfinite(to_go):
             return False
@@ -2278,7 +2298,7 @@ MAX_TURN_BURST = 8
 MAX_ARC_BURST = 4
 GOAL_TOL_ENTER = 0.22
 GOAL_BACK_RANGE = 0.6
-DETOUR_RATIO = 1.8     # route longer than this x straight line (+ slack, ticks): goal is behind a wall
+DETOUR_RATIO = 1.8
 DETOUR_SLACK = 15.0
 
 SPIN_WINDOW = 140
@@ -2290,6 +2310,7 @@ ESCAPE_DRIVE_TICKS = 14
 WALL_KEEP = 0.6
 WALL_KEEP_HOME = 0.38
 WALL_TOUCH = 0.37
+WALL_LOOP_LIMIT = 4
 
 
 class MyAgent(NavCore):
@@ -2299,6 +2320,7 @@ class MyAgent(NavCore):
         self._hist: list[tuple[int, int, int]] = []
         self._escape: dict | None = None
         self.escapes = 0
+        self._wall_hits = 0
         self._lost_turn = 0
         self._look_again = False
         self._zero_acts = 0
@@ -2419,6 +2441,12 @@ class MyAgent(NavCore):
             if room < 1:
                 if free < WALL_TOUCH:
                     return B, 2, "too close to the wall ahead: backing off"
+                moved = sum(n for _, n, k in self._hist[-12:] if k)
+                self._wall_hits = self._wall_hits + 1 if moved == 0 else 1
+                if self._wall_hits >= WALL_LOOP_LIMIT:
+                    self._wall_hits = 0
+                    self._drop_route_ahead()
+                    return self._start_escape("stuck between the route and a wall: escaping")
                 deg, open_free = self._open_heading(prefer=self._aim_err, need=keep + 0.4)
                 if abs(deg) < 1.0 or open_free < keep + 0.3:
                     deg = 30.0 if self._aim_err >= 0 else -30.0
